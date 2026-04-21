@@ -21,6 +21,7 @@ dependencies = [
     "torchmetrics>=1.8.0",
     "wandb>=0.21.0",
     "huggingface-hub==1.2.3",
+    "flash_attn_3",
     "torch==2.8.0",
     "torchvision",
     "xformers>=0.0.32.post2",
@@ -53,6 +54,15 @@ build-backend = "setuptools.build_meta"
 [tool.uv.pip]
 # Use uv's auto detection when installing via `uv pip`
 torch-backend = "auto"
+
+[tool.uv.sources]
+flash_attn_3 = { index = "flash-attn-3-cu128-torch280" }
+
+[[tool.uv.index]]
+name = "flash-attn-3-cu128-torch280"
+url = "https://windreamer.github.io/flash-attention3-wheels/cu128_torch280"
+format = "flat"
+explicit = true
 
 [tool.uv]
 exclude-dependencies= ["pillow"]
