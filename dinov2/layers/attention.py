@@ -114,10 +114,16 @@ class Attention(nn.Module):
 
 
 class MemEffAttention(Attention):
-    def forward(self, x: Tensor, attn_bias=None) -> Tensor:
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
         try:
-            memory_efficient_attention, unbind = _load_xformers_attention_ops()
+            self._memory_efficient_attention, self._unbind = _load_xformers_attention_ops()
         except ImportError:
+            self._memory_efficient_attention = None
+            self._unbind = None
+
+    def forward(self, x: Tensor, attn_bias=None) -> Tensor:
+        if self._memory_efficient_attention is None or self._unbind is None:
             if attn_bias is not None:
                 raise AssertionError("xFormers is required for using nested tensors")
             return super().forward(x)
@@ -125,9 +131,9 @@ class MemEffAttention(Attention):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads)
 
-        q, k, v = unbind(qkv, 2)
+        q, k, v = self._unbind(qkv, 2)
 
-        x = memory_efficient_attention(q, k, v, attn_bias=attn_bias)
+        x = self._memory_efficient_attention(q, k, v, attn_bias=attn_bias)
         x = x.reshape([B, N, C])
 
         x = self.proj(x)
@@ -166,9 +172,15 @@ class FlashAttention3Parallel(Attention):
         super().__init__(*args, **kwargs)
         if self.attn_drop != 0.0:
             raise AssertionError("attention_backend='fa3' does not support attention dropout")
+        try:
+            self._flash_attn_func, self._flash_attn_varlen_func = _load_flash_attn_3_bindings()
+        except ImportError as exc:
+            raise ImportError(
+                "attention_backend='fa3' requires the flash_attn_interface package "
+                "with flash_attn_func and flash_attn_varlen_func available"
+            ) from exc
 
     def _validate_runtime(self, x: Tensor) -> None:
-        ensure_flash_attn_3_available()
         if x.device.type != "cuda":
             raise AssertionError("attention_backend='fa3' requires CUDA tensors")
         if x.dtype not in (torch.float16, torch.bfloat16):
@@ -184,9 +196,8 @@ class FlashAttention3Parallel(Attention):
 
     def forward_dense(self, x: Tensor) -> Tensor:
         self._validate_runtime(x)
-        flash_attn_func_impl, _ = _load_flash_attn_3_bindings()
         q, k, v = self._reshape_qkv(x)
-        x = flash_attn_func_impl(  # type: ignore[misc]
+        x = self._flash_attn_func(  # type: ignore[misc]
             q,
             k,
             v,
@@ -200,9 +211,8 @@ class FlashAttention3Parallel(Attention):
         self._validate_runtime(x)
         if x.ndim != 2:
             raise AssertionError("Packed FA3 attention expects [total_tokens, dim] input")
-        _, flash_attn_varlen_func_impl = _load_flash_attn_3_bindings()
         q, k, v = self._reshape_qkv(x)
-        x = flash_attn_varlen_func_impl(  # type: ignore[misc]
+        x = self._flash_attn_varlen_func(  # type: ignore[misc]
             q,
             k,
             v,
