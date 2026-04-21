@@ -22,6 +22,7 @@ import torch
 from dinov2.data import collate_data_and_cast, DataAugmentationDINO, MaskingGenerator
 import dinov2.distributed as distributed
 from dinov2.fsdp import FSDPCheckpointer
+from dinov2.layers.attention import get_attention_backend_eval_dtype
 from dinov2.logging import MetricLogger
 from dinov2.utils.config import setup
 from dinov2.utils.utils import CosineScheduler
@@ -219,6 +220,11 @@ def _iter_vit_blocks(backbone):
             yield blk
 
 
+def _get_eval_backbone_dtype(backbone):
+    attention_backend = getattr(backbone, "attention_backend", "memeff")
+    return get_attention_backend_eval_dtype(attention_backend) or next(backbone.parameters()).dtype
+
+
 def _load_pretrained_backbone(cfg, model):
     def _mlp_kind(block):
         if hasattr(block.mlp, "fc1"):
@@ -361,6 +367,8 @@ def do_test(cfg, model, iteration): # save teacher checkpoint (used for eval onl
     load_msg = teacher.load_state_dict(teacher_state, strict=False)
     logger.info("Loaded teacher for downstream eval with msg: %s", load_msg)
     teacher = teacher.cuda()
+    eval_dtype = _get_eval_backbone_dtype(teacher)
+    teacher = teacher.to(dtype=eval_dtype)
     teacher.eval()
     teacher.requires_grad_(False)
     device = next(teacher.parameters()).device
@@ -413,7 +421,7 @@ def do_test(cfg, model, iteration): # save teacher checkpoint (used for eval onl
         targets = []
         with torch.no_grad():
             for images, labels in loader:
-                images = images.to(device, non_blocking=True)
+                images = images.to(device, dtype=eval_dtype, non_blocking=True)
                 out = teacher(images, is_training=True)
                 cls = out["x_norm_clstoken"].float()
                 if to_cpu:

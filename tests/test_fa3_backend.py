@@ -9,6 +9,7 @@ from torch import nn
 
 from dinov2.layers import Mlp
 from dinov2.layers import attention as attention_mod
+from dinov2.layers.attention import FlashAttention3Parallel, get_attention_backend_eval_dtype
 from dinov2.layers.block import (
     PackedSequenceBatch,
     ParallelFA3Block,
@@ -200,6 +201,16 @@ def test_packed_stochastic_depth_scales_each_group_independently(monkeypatch):
 def test_fa3_block_chunks_fail_early(fake_fa3):
     with pytest.raises(AssertionError, match="block_chunks == 0"):
         _make_small_vit("fa3", block_chunks=1)
+
+
+def test_fa3_rejects_attention_dropout(fake_fa3):
+    with pytest.raises(AssertionError, match="does not support attention dropout"):
+        FlashAttention3Parallel(dim=32, num_heads=4, attn_drop=0.1)
+
+
+def test_eval_dtype_policy_uses_fp16_for_fa3(fake_fa3):
+    assert get_attention_backend_eval_dtype("fa3") == torch.float16
+    assert get_attention_backend_eval_dtype("memeff") is None
 
 
 def test_parallel_fa3_block_packed_matches_separate_execution(fake_fa3):

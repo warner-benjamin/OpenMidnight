@@ -116,6 +116,12 @@ def is_flash_attn_3_available() -> bool:
     return FLASH_ATTN_3_AVAILABLE
 
 
+def get_attention_backend_eval_dtype(attention_backend: str):
+    if attention_backend == "fa3":
+        return torch.float16
+    return None
+
+
 def ensure_flash_attn_3_available() -> None:
     if FLASH_ATTN_3_AVAILABLE:
         return
@@ -126,6 +132,11 @@ def ensure_flash_attn_3_available() -> None:
 
 
 class FlashAttention3Parallel(Attention):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self.attn_drop != 0.0:
+            raise AssertionError("attention_backend='fa3' does not support attention dropout")
+
     def _validate_runtime(self, x: Tensor) -> None:
         ensure_flash_attn_3_available()
         if x.device.type != "cuda":
