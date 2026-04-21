@@ -4,7 +4,6 @@
 # found in the LICENSE file in the root directory of this source tree.
 
 from typing import Callable, Optional
-import warnings
 
 from torch import Tensor, nn
 import torch.nn.functional as F
@@ -33,8 +32,7 @@ class SwiGLUFFN(nn.Module):
         return self.w3(hidden)
 
 SwiGLU = SwiGLUFFN
-XFORMERS_AVAILABLE = False
-warnings.warn("Using native SwiGLU implementation (SwiGLU)")
+USES_NATIVE_SWIGLU = True
 
 
 class SwiGLUFFNFused(SwiGLU):

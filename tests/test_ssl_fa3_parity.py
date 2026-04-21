@@ -54,16 +54,23 @@ def _run_ssl_subprocess(backend: str, scenario: str, output_path: Path):
     )
 
 
+@pytest.fixture(scope="module")
+def parity_runtime_prereqs():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for SSL FA3 parity test")
+    if not _has_xformers_runtime():
+        pytest.skip("xFormers runtime required for memeff baseline")
+    if not _has_flash_attn_runtime():
+        pytest.skip("flash_attn_interface runtime required for FA3 parity")
+
+
 def _assert_named_tensors_close(lhs, rhs, *, rtol: float, atol: float):
     assert lhs.keys() == rhs.keys()
     for name in lhs:
         torch.testing.assert_close(lhs[name], rhs[name], rtol=rtol, atol=atol, msg=name)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for SSL FA3 parity test")
-@pytest.mark.skipif(not _has_xformers_runtime(), reason="xFormers runtime required for memeff baseline")
-@pytest.mark.skipif(not _has_flash_attn_runtime(), reason="flash_attn_interface runtime required for FA3 parity")
-def test_ssl_forward_backward_parity_memeff_vs_fa3():
+def test_ssl_forward_backward_parity_memeff_vs_fa3(parity_runtime_prereqs):
     with TemporaryDirectory() as tmpdir:
         tmpdir_path = Path(tmpdir)
         memeff_path = tmpdir_path / "memeff.pt"
@@ -83,10 +90,7 @@ def test_ssl_forward_backward_parity_memeff_vs_fa3():
     _assert_named_tensors_close(memeff["grads"], fa3["grads"], rtol=1e-2, atol=5e-4)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for SSL FA3 parity test")
-@pytest.mark.skipif(not _has_xformers_runtime(), reason="xFormers runtime required for memeff baseline")
-@pytest.mark.skipif(not _has_flash_attn_runtime(), reason="flash_attn_interface runtime required for FA3 parity")
-def test_ssl_forward_backward_parity_memeff_vs_fa3_with_ibot():
+def test_ssl_forward_backward_parity_memeff_vs_fa3_with_ibot(parity_runtime_prereqs):
     with TemporaryDirectory() as tmpdir:
         tmpdir_path = Path(tmpdir)
         memeff_path = tmpdir_path / "memeff_ibot.pt"

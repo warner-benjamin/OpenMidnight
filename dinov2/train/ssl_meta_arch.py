@@ -20,13 +20,6 @@ from dinov2.models.vision_transformer import BlockChunk
 
 logger = logging.getLogger("dinov2")
 
-
-def _concat_and_split_head_inputs(tensor_list):
-    lengths = [tensor.shape[1] for tensor in tensor_list]
-    cat_inputs = torch.cat(tensor_list, dim=1)
-    return lengths, cat_inputs
-
-
 class SSLMetaArch(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -265,7 +258,8 @@ class SSLMetaArch(nn.Module):
                 ]
 
         # 2: run
-        split_lengths, cat_inputs = _concat_and_split_head_inputs(inputs_for_student_head_list)
+        split_lengths = [tensor.shape[1] for tensor in inputs_for_student_head_list]
+        cat_inputs = torch.cat(inputs_for_student_head_list, dim=1)
         outputs_list = list(self.student.dino_head(cat_inputs).split(split_lengths, dim=1))
 
         # 3a: local crops cls tokens

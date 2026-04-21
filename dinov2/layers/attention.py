@@ -20,8 +20,8 @@ from torch import nn, Tensor
 
 logger = logging.getLogger("dinov2")
 
-flash_attn_func = None
-flash_attn_varlen_func = None
+_FLASH_ATTN_FUNC = None
+_FLASH_ATTN_VARLEN_FUNC = None
 FLASH_ATTN_3_AVAILABLE = False
 FLASH_ATTN_3_IMPORT_ERROR: Optional[ImportError] = None
 _XFORMERS_ATTENTION_OPS = None
@@ -56,20 +56,20 @@ def _load_xformers_attention_ops():
 
 
 def _load_flash_attn_3_bindings():
-    global flash_attn_func, flash_attn_varlen_func, FLASH_ATTN_3_AVAILABLE, FLASH_ATTN_3_IMPORT_ERROR
-    if flash_attn_func is not None and flash_attn_varlen_func is not None:
-        return flash_attn_func, flash_attn_varlen_func
+    global _FLASH_ATTN_FUNC, _FLASH_ATTN_VARLEN_FUNC, FLASH_ATTN_3_AVAILABLE, FLASH_ATTN_3_IMPORT_ERROR
+    if _FLASH_ATTN_FUNC is not None and _FLASH_ATTN_VARLEN_FUNC is not None:
+        return _FLASH_ATTN_FUNC, _FLASH_ATTN_VARLEN_FUNC
     try:
         module = importlib.import_module("flash_attn_interface")
     except ImportError as exc:
         FLASH_ATTN_3_AVAILABLE = False
         FLASH_ATTN_3_IMPORT_ERROR = exc
         raise
-    flash_attn_func = module.flash_attn_func
-    flash_attn_varlen_func = module.flash_attn_varlen_func
+    _FLASH_ATTN_FUNC = module.flash_attn_func
+    _FLASH_ATTN_VARLEN_FUNC = module.flash_attn_varlen_func
     FLASH_ATTN_3_AVAILABLE = True
     FLASH_ATTN_3_IMPORT_ERROR = None
-    return flash_attn_func, flash_attn_varlen_func
+    return _FLASH_ATTN_FUNC, _FLASH_ATTN_VARLEN_FUNC
 
 
 class Attention(nn.Module):
@@ -141,12 +141,12 @@ class MemEffAttention(Attention):
 
 
 def is_flash_attn_3_available() -> bool:
-    if flash_attn_func is not None and flash_attn_varlen_func is not None:
+    if _FLASH_ATTN_FUNC is not None and _FLASH_ATTN_VARLEN_FUNC is not None:
         return True
     return importlib.util.find_spec("flash_attn_interface") is not None
 
 
-def get_attention_backend_eval_dtype(attention_backend: str):
+def get_attention_backend_eval_dtype(attention_backend: str) -> Optional[torch.dtype]:
     if attention_backend == "fa3":
         return torch.float16
     return None
@@ -155,7 +155,6 @@ def get_attention_backend_eval_dtype(attention_backend: str):
 def ensure_flash_attn_3_available() -> None:
     try:
         _load_flash_attn_3_bindings()
-        return
     except ImportError as exc:
         raise ImportError(
             "attention_backend='fa3' requires the flash_attn_interface package "

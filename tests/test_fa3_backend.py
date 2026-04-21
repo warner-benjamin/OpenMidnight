@@ -52,6 +52,7 @@ def _fake_flash_attn_varlen(
         k_end = int(cu_seqlens_k[idx + 1].item())
         q_seq = q[q_start:q_end].permute(1, 0, 2).unsqueeze(0)
         k_seq = k[k_start:k_end].permute(1, 0, 2).unsqueeze(0)
+        # FA3 varlen uses the same sequence bounds for keys and values.
         v_seq = v[k_start:k_end].permute(1, 0, 2).unsqueeze(0)
         out = F.scaled_dot_product_attention(q_seq, k_seq, v_seq, is_causal=causal)
         outputs.append(out.squeeze(0).permute(1, 0, 2))
@@ -62,8 +63,8 @@ def _fake_flash_attn_varlen(
 def fake_fa3(monkeypatch):
     monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_AVAILABLE", True)
     monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_IMPORT_ERROR", None)
-    monkeypatch.setattr(attention_mod, "flash_attn_func", _fake_flash_attn)
-    monkeypatch.setattr(attention_mod, "flash_attn_varlen_func", _fake_flash_attn_varlen)
+    monkeypatch.setattr(attention_mod, "_FLASH_ATTN_FUNC", _fake_flash_attn)
+    monkeypatch.setattr(attention_mod, "_FLASH_ATTN_VARLEN_FUNC", _fake_flash_attn_varlen)
     monkeypatch.setattr(attention_mod.FlashAttention3Parallel, "_validate_runtime", lambda self, x: None)
 
 
@@ -107,8 +108,8 @@ def test_build_model_fa3_requires_flash_attn_interface():
         drop_path_uniform=True,
     )
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(attention_mod, "flash_attn_func", None)
-        monkeypatch.setattr(attention_mod, "flash_attn_varlen_func", None)
+        monkeypatch.setattr(attention_mod, "_FLASH_ATTN_FUNC", None)
+        monkeypatch.setattr(attention_mod, "_FLASH_ATTN_VARLEN_FUNC", None)
         monkeypatch.setattr(attention_mod, "_load_flash_attn_3_bindings", fail_load_flash_attn)
         monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_AVAILABLE", False)
         monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_IMPORT_ERROR", ImportError("flash_attn_interface missing"))
@@ -238,13 +239,12 @@ def test_ibot_loss_falls_back_when_xformers_cross_entropy_is_missing(monkeypatch
 
 
 def test_ibot_loss_honors_xformers_disabled_env(monkeypatch):
+    def fail_import(_name):
+        raise AssertionError("xformers import should be skipped")
+
     monkeypatch.setattr(ibot_patch_loss_mod, "_XFORMERS_CROSS_ENTROPY", None)
     monkeypatch.setenv("XFORMERS_DISABLED", "1")
-    monkeypatch.setattr(
-        ibot_patch_loss_mod.importlib,
-        "import_module",
-        lambda name: (_ for _ in ()).throw(AssertionError("xformers import should be skipped")),
-    )
+    monkeypatch.setattr(ibot_patch_loss_mod.importlib, "import_module", fail_import)
 
     teacher = torch.tensor([[0.4, 0.6]], dtype=torch.float32)
     student = torch.tensor([[0.1, -0.2]], dtype=torch.float32)
@@ -255,12 +255,11 @@ def test_ibot_loss_honors_xformers_disabled_env(monkeypatch):
 
 
 def test_ibot_loss_env_override_ignores_cached_xformers_cross_entropy(monkeypatch):
+    def fail_cached_cross_entropy(*_args, **_kwargs):
+        raise AssertionError("cached xformers CE should be ignored")
+
     monkeypatch.setenv("XFORMERS_DISABLED", "1")
-    monkeypatch.setattr(
-        ibot_patch_loss_mod,
-        "_XFORMERS_CROSS_ENTROPY",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("cached xformers CE should be ignored")),
-    )
+    monkeypatch.setattr(ibot_patch_loss_mod, "_XFORMERS_CROSS_ENTROPY", fail_cached_cross_entropy)
 
     teacher = torch.tensor([[0.7, 0.3]], dtype=torch.float32)
     student = torch.tensor([[0.4, -0.5]], dtype=torch.float32)

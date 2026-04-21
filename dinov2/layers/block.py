@@ -10,9 +10,9 @@
 import logging
 import importlib
 import os
+import warnings
 from dataclasses import dataclass, replace
 from typing import Callable, List, Any, Tuple, Dict, Optional
-import warnings
 
 import torch
 from torch import nn, Tensor
@@ -307,6 +307,8 @@ def add_residual(x, brange, residual, residual_scale_factor, scaling_vector=None
 
 
 def gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) -> PackedSequenceBatch:
+    # This helper only keeps the metadata needed by scatter_add_sequencewise().
+    # It is not meant to preserve the original group layout for unpacking.
     seq_lens = [packed.seq_lens[idx] for idx in seq_ids]
     max_seqlen = max(seq_lens, default=0)
     token_slices = []

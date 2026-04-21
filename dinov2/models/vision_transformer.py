@@ -40,7 +40,7 @@ def _resolve_block_fn(attention_backend: str):
         return partial(NestedTensorBlock, attn_class=MemEffAttention)
     if attention_backend == "fa3":
         ensure_flash_attn_3_available()
-        return partial(ParallelFA3Block)
+        return ParallelFA3Block
     raise AssertionError(f"Unsupported attention backend: {attention_backend}")
 
 
@@ -287,9 +287,9 @@ class DinoVisionTransformer(nn.Module):
             masks_list = [None] * len(x_list)
         if self.attention_backend == "fa3":
             return self.forward_features_list_fa3_parallel(x_list, masks_list)
-        return self.forward_features_list_memeff(x_list, masks_list)
+        return self.forward_features_list_nested(x_list, masks_list)
 
-    def forward_features_list_memeff(self, x_list, masks_list):
+    def forward_features_list_nested(self, x_list, masks_list):
         x = [self.prepare_tokens_with_masks(x, masks) for x, masks in zip(x_list, masks_list)]
         for blk in self.blocks:
             x = blk(x)
@@ -385,14 +385,12 @@ def init_weights_vit_timm(module: nn.Module, name: str = ""):
 
 
 def vit_small(patch_size=16, num_register_tokens=0, **kwargs):
-    attention_backend = kwargs.get("attention_backend", "memeff")
     model = DinoVisionTransformer(
         patch_size=patch_size,
         embed_dim=384,
         depth=12,
         num_heads=6,
         mlp_ratio=4,
-        block_fn=_resolve_block_fn(attention_backend),
         num_register_tokens=num_register_tokens,
         **kwargs,
     )
@@ -400,14 +398,12 @@ def vit_small(patch_size=16, num_register_tokens=0, **kwargs):
 
 
 def vit_base(patch_size=16, num_register_tokens=0, **kwargs):
-    attention_backend = kwargs.get("attention_backend", "memeff")
     model = DinoVisionTransformer(
         patch_size=patch_size,
         embed_dim=768,
         depth=12,
         num_heads=12,
         mlp_ratio=4,
-        block_fn=_resolve_block_fn(attention_backend),
         num_register_tokens=num_register_tokens,
         **kwargs,
     )
@@ -415,14 +411,12 @@ def vit_base(patch_size=16, num_register_tokens=0, **kwargs):
 
 
 def vit_large(patch_size=16, num_register_tokens=0, **kwargs):
-    attention_backend = kwargs.get("attention_backend", "memeff")
     model = DinoVisionTransformer(
         patch_size=patch_size,
         embed_dim=1024,
         depth=24,
         num_heads=16,
         mlp_ratio=4,
-        block_fn=_resolve_block_fn(attention_backend),
         num_register_tokens=num_register_tokens,
         **kwargs,
     )
@@ -433,14 +427,12 @@ def vit_giant2(patch_size=16, num_register_tokens=0, **kwargs):
     """
     Close to ViT-giant, with embed-dim 1536 and 24 heads => embed-dim per head 64
     """
-    attention_backend = kwargs.get("attention_backend", "memeff")
     model = DinoVisionTransformer(
         patch_size=patch_size,
         embed_dim=1536,
         depth=40,
         num_heads=24,
         mlp_ratio=4,
-        block_fn=_resolve_block_fn(attention_backend),
         num_register_tokens=num_register_tokens,
         **kwargs,
     )
