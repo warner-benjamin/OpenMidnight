@@ -135,10 +135,8 @@ def test_dense_fa3_state_dict_and_intermediate_layers(fake_fa3):
     torch.manual_seed(0)
     memeff = _make_small_vit("memeff")
     fa3 = _make_small_vit("fa3")
-    teacher = _make_small_vit("fa3")
 
     fa3.load_state_dict(memeff.state_dict(), strict=True)
-    teacher.load_state_dict(fa3.state_dict(), strict=True)
 
     assert list(memeff.state_dict().keys()) == list(fa3.state_dict().keys())
     assert [name for name, _ in memeff.named_parameters()] == [name for name, _ in fa3.named_parameters()]

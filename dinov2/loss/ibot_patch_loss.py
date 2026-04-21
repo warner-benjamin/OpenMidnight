@@ -44,6 +44,7 @@ def lossfunc(t, s, temp):
         return -cross_entropy(s.unsqueeze(0), t.unsqueeze(0), temp, bw_inplace=True).squeeze(0)
     elif s.ndim == 3:
         return -cross_entropy(s, t, temp, bw_inplace=True)
+    raise AssertionError(f"Unsupported student logits rank for xFormers cross entropy: {s.ndim}")
 
 
 class iBOTPatchLoss(nn.Module):

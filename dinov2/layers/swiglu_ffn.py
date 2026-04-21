@@ -32,7 +32,6 @@ class SwiGLUFFN(nn.Module):
         return self.w3(hidden)
 
 SwiGLU = SwiGLUFFN
-USES_NATIVE_SWIGLU = True
 
 
 class SwiGLUFFNFused(SwiGLU):

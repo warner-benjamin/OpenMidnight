@@ -70,41 +70,35 @@ def _assert_named_tensors_close(lhs, rhs, *, rtol: float, atol: float):
         torch.testing.assert_close(lhs[name], rhs[name], rtol=rtol, atol=atol, msg=name)
 
 
-def test_ssl_forward_backward_parity_memeff_vs_fa3(parity_runtime_prereqs):
+@pytest.mark.parametrize(
+    ("scenario", "loss_rtol", "loss_atol", "grad_rtol", "grad_atol"),
+    [
+        ("dino", 1e-3, 1e-4, 1e-2, 5e-4),
+        ("ibot", 3e-3, 5e-4, 2e-2, 1e-3),
+    ],
+)
+def test_ssl_forward_backward_parity_memeff_vs_fa3(
+    parity_runtime_prereqs,
+    scenario,
+    loss_rtol: float,
+    loss_atol: float,
+    grad_rtol: float,
+    grad_atol: float,
+):
     with TemporaryDirectory() as tmpdir:
         tmpdir_path = Path(tmpdir)
-        memeff_path = tmpdir_path / "memeff.pt"
-        fa3_path = tmpdir_path / "fa3.pt"
+        memeff_path = tmpdir_path / f"memeff_{scenario}.pt"
+        fa3_path = tmpdir_path / f"fa3_{scenario}.pt"
 
-        memeff_run = _run_ssl_subprocess("memeff", "dino", memeff_path)
+        memeff_run = _run_ssl_subprocess("memeff", scenario, memeff_path)
         assert memeff_run.returncode == 0, memeff_run.stderr or memeff_run.stdout
 
-        fa3_run = _run_ssl_subprocess("fa3", "dino", fa3_path)
+        fa3_run = _run_ssl_subprocess("fa3", scenario, fa3_path)
         assert fa3_run.returncode == 0, fa3_run.stderr or fa3_run.stdout
 
         memeff = torch.load(memeff_path, map_location="cpu")
         fa3 = torch.load(fa3_path, map_location="cpu")
 
     _assert_named_tensors_close(memeff["initial_student"], fa3["initial_student"], rtol=0.0, atol=0.0)
-    _assert_named_tensors_close(memeff["loss_dict"], fa3["loss_dict"], rtol=1e-3, atol=1e-4)
-    _assert_named_tensors_close(memeff["grads"], fa3["grads"], rtol=1e-2, atol=5e-4)
-
-
-def test_ssl_forward_backward_parity_memeff_vs_fa3_with_ibot(parity_runtime_prereqs):
-    with TemporaryDirectory() as tmpdir:
-        tmpdir_path = Path(tmpdir)
-        memeff_path = tmpdir_path / "memeff_ibot.pt"
-        fa3_path = tmpdir_path / "fa3_ibot.pt"
-
-        memeff_run = _run_ssl_subprocess("memeff", "ibot", memeff_path)
-        assert memeff_run.returncode == 0, memeff_run.stderr or memeff_run.stdout
-
-        fa3_run = _run_ssl_subprocess("fa3", "ibot", fa3_path)
-        assert fa3_run.returncode == 0, fa3_run.stderr or fa3_run.stdout
-
-        memeff = torch.load(memeff_path, map_location="cpu")
-        fa3 = torch.load(fa3_path, map_location="cpu")
-
-    _assert_named_tensors_close(memeff["initial_student"], fa3["initial_student"], rtol=0.0, atol=0.0)
-    _assert_named_tensors_close(memeff["loss_dict"], fa3["loss_dict"], rtol=3e-3, atol=5e-4)
-    _assert_named_tensors_close(memeff["grads"], fa3["grads"], rtol=2e-2, atol=1e-3)
+    _assert_named_tensors_close(memeff["loss_dict"], fa3["loss_dict"], rtol=loss_rtol, atol=loss_atol)
+    _assert_named_tensors_close(memeff["grads"], fa3["grads"], rtol=grad_rtol, atol=grad_atol)
