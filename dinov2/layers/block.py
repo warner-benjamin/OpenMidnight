@@ -12,7 +12,7 @@ import importlib
 import os
 import warnings
 from dataclasses import dataclass, replace
-from typing import Callable, List, Any, Tuple, Dict, Optional
+from typing import Callable, List, Any, Tuple, Dict, Optional, Union
 
 import torch
 from torch import nn, Tensor
@@ -74,8 +74,7 @@ class PackedSequenceSlice:
 def _build_cu_seqlens(seq_lens: List[int], device: torch.device) -> Tensor:
     cu_seqlens = torch.empty(len(seq_lens) + 1, device=device, dtype=torch.int32)
     cu_seqlens[0] = 0
-    if seq_lens:
-        cu_seqlens[1:] = torch.tensor(seq_lens, device=device, dtype=torch.int32).cumsum(dim=0)
+    cu_seqlens[1:] = torch.tensor(seq_lens, device=device, dtype=torch.int32).cumsum(dim=0)
     return cu_seqlens
 
 
@@ -538,7 +537,7 @@ class ParallelFA3Block(Block):
         packed = replace(packed, x=packed.x + self.ls2(self.mlp(self.norm2(packed.x))))
         return packed
 
-    def forward(self, x_or_packed: Tensor | PackedSequenceBatch) -> Tensor | PackedSequenceBatch:
+    def forward(self, x_or_packed: Union[Tensor, PackedSequenceBatch]) -> Union[Tensor, PackedSequenceBatch]:
         if isinstance(x_or_packed, PackedSequenceBatch):
             return self.forward_packed(x_or_packed)
         if isinstance(x_or_packed, Tensor):

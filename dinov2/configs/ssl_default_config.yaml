@@ -72,7 +72,7 @@ train:
   unfreeze_last_n_blocks: 40
 student:
   arch: vit_large
-  attention_backend: "memeff"
+  attention_backend: memeff
   patch_size: 16
   drop_path_rate: 0.3
   layerscale: 1.0e-05

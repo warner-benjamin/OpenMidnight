@@ -12,6 +12,7 @@ from dinov2.layers import attention as attention_mod
 from dinov2.layers.attention import FlashAttention3Parallel, get_attention_backend_eval_dtype
 from dinov2.layers.block import (
     PackedSequenceBatch,
+    PackedSequenceSlice,
     ParallelFA3Block,
     pack_token_groups,
     packed_drop_add_residual_stochastic_depth,
@@ -187,7 +188,7 @@ def test_packed_stochastic_depth_scales_each_group_independently(monkeypatch):
         group_names=["global", "local"],
     )
 
-    def residual_func(subpacked: PackedSequenceBatch) -> PackedSequenceBatch:
+    def residual_func(subpacked: PackedSequenceSlice) -> PackedSequenceSlice:
         return replace(subpacked, x=torch.ones_like(subpacked.x))
 
     out = packed_drop_add_residual_stochastic_depth(packed, residual_func, sample_drop_ratio=0.5)
