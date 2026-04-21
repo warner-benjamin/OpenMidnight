@@ -8,6 +8,7 @@
 #   https://github.com/rwightman/pytorch-image-models/tree/master/timm/layers/patch_embed.py
 
 import logging
+import importlib
 import os
 from dataclasses import dataclass, replace
 from typing import Callable, List, Any, Tuple, Dict, Optional
@@ -24,20 +25,35 @@ from .mlp import Mlp
 
 logger = logging.getLogger("dinov2")
 
+_XFORMERS_FMHA = None
+_XFORMERS_BLOCK_IMPORT_ERROR: Optional[ImportError] = None
+_XFORMERS_BLOCK_STATUS_REPORTED = False
 
-XFORMERS_ENABLED = os.environ.get("XFORMERS_DISABLED") is None
-try:
-    if XFORMERS_ENABLED:
-        from xformers.ops import fmha, scaled_index_add, index_select_cat
 
-        XFORMERS_AVAILABLE = True
-        warnings.warn("xFormers is available (Block)")
-    else:
-        warnings.warn("xFormers is disabled (Block)")
-        raise ImportError
-except ImportError:
-    XFORMERS_AVAILABLE = False
-    warnings.warn("xFormers is not available (Block)")
+def _report_xformers_block_status(message: str) -> None:
+    global _XFORMERS_BLOCK_STATUS_REPORTED
+    if not _XFORMERS_BLOCK_STATUS_REPORTED:
+        warnings.warn(message)
+        _XFORMERS_BLOCK_STATUS_REPORTED = True
+
+
+def _load_xformers_fmha():
+    global _XFORMERS_FMHA, _XFORMERS_BLOCK_IMPORT_ERROR
+    if _XFORMERS_FMHA is not None:
+        return _XFORMERS_FMHA
+    if os.environ.get("XFORMERS_DISABLED") is not None:
+        _XFORMERS_BLOCK_IMPORT_ERROR = ImportError("xFormers is disabled (Block)")
+        _report_xformers_block_status("xFormers is disabled (Block)")
+        raise _XFORMERS_BLOCK_IMPORT_ERROR
+    try:
+        ops = importlib.import_module("xformers.ops")
+    except ImportError as exc:
+        _XFORMERS_BLOCK_IMPORT_ERROR = exc
+        _report_xformers_block_status("xFormers is not available (Block)")
+        raise
+    _XFORMERS_FMHA = ops.fmha
+    _report_xformers_block_status("xFormers is available (Block)")
+    return _XFORMERS_FMHA
 
 
 @dataclass(frozen=True)
@@ -281,15 +297,13 @@ def get_sequence_branges_scales(n_sequences: int, device: torch.device, sample_d
 
 
 def add_residual(x, brange, residual, residual_scale_factor, scaling_vector=None):
-    if scaling_vector is None:
-        x_flat = x.flatten(1)
-        residual = residual.flatten(1)
-        x_plus_residual = torch.index_add(x_flat, 0, brange, residual.to(dtype=x.dtype), alpha=residual_scale_factor)
-    else:
-        x_plus_residual = scaled_index_add(
-            x, brange, residual.to(dtype=x.dtype), scaling=scaling_vector, alpha=residual_scale_factor
-        )
-    return x_plus_residual
+    residual = residual.to(dtype=x.dtype)
+    if scaling_vector is not None:
+        residual = residual * scaling_vector.to(dtype=residual.dtype)
+        return torch.index_add(x, 0, brange, residual, alpha=residual_scale_factor)
+    x_flat = x.flatten(1)
+    residual = residual.flatten(1)
+    return torch.index_add(x_flat, 0, brange, residual, alpha=residual_scale_factor)
 
 
 def gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) -> PackedSequenceBatch:
@@ -369,6 +383,7 @@ def get_attn_bias_and_cat(x_list, branges=None):
     """
     this will perform the index select, cat the tensors, and provide the attn_bias from cache
     """
+    fmha = _load_xformers_fmha()
     batch_sizes = [b.shape[0] for b in branges] if branges is not None else [x.shape[0] for x in x_list]
     all_shapes = tuple((b, x.shape[1]) for b, x in zip(batch_sizes, x_list))
     if all_shapes not in attn_bias_cache.keys():
@@ -381,7 +396,10 @@ def get_attn_bias_and_cat(x_list, branges=None):
         attn_bias_cache[all_shapes] = attn_bias
 
     if branges is not None:
-        cat_tensors = index_select_cat([x.flatten(1) for x in x_list], branges).view(1, -1, x_list[0].shape[-1])
+        cat_tensors = torch.cat(
+            [x[brange].reshape(1, -1, x.shape[-1]) for x, brange in zip(x_list, branges)],
+            dim=1,
+        )
     else:
         tensors_bs1 = tuple(x.reshape([1, -1, *x.shape[2:]]) for x in x_list)
         cat_tensors = torch.cat(tensors_bs1, dim=1)
@@ -457,7 +475,9 @@ class NestedTensorBlock(Block):
         if isinstance(x_or_x_list, Tensor):
             return super().forward(x_or_x_list)
         elif isinstance(x_or_x_list, list):
-            if not XFORMERS_AVAILABLE:
+            try:
+                _load_xformers_fmha()
+            except ImportError:
                 raise AssertionError("xFormers is required for using nested tensors")
             return self.forward_nested(x_or_x_list)
         else:

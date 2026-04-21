@@ -3,7 +3,6 @@
 # This source code is licensed under the Apache License, Version 2.0
 # found in the LICENSE file in the root directory of this source tree.
 
-import os
 from typing import Callable, Optional
 import warnings
 
@@ -33,22 +32,9 @@ class SwiGLUFFN(nn.Module):
         hidden = F.silu(x1) * x2
         return self.w3(hidden)
 
-
-XFORMERS_ENABLED = os.environ.get("XFORMERS_DISABLED") is None
-try:
-    if XFORMERS_ENABLED:
-        from xformers.ops import SwiGLU
-
-        XFORMERS_AVAILABLE = True
-        warnings.warn("xFormers is available (SwiGLU)")
-    else:
-        warnings.warn("xFormers is disabled (SwiGLU)")
-        raise ImportError
-except ImportError:
-    SwiGLU = SwiGLUFFN
-    XFORMERS_AVAILABLE = False
-
-    warnings.warn("xFormers is not available (SwiGLU)")
+SwiGLU = SwiGLUFFN
+XFORMERS_AVAILABLE = False
+warnings.warn("Using native SwiGLU implementation (SwiGLU)")
 
 
 class SwiGLUFFNFused(SwiGLU):

@@ -87,6 +87,8 @@ def _make_small_vit(attention_backend="memeff", num_register_tokens=0, block_chu
 
 
 def test_build_model_fa3_requires_flash_attn_interface():
+    def fail_load_flash_attn():
+        raise ImportError("flash_attn_interface missing")
     args = SimpleNamespace(
         arch="vit_small",
         attention_backend="fa3",
@@ -103,8 +105,14 @@ def test_build_model_fa3_requires_flash_attn_interface():
         drop_path_rate=0.0,
         drop_path_uniform=True,
     )
-    with pytest.raises(ImportError, match="flash_attn_interface"):
-        build_model(args, img_size=16)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(attention_mod, "flash_attn_func", None)
+        monkeypatch.setattr(attention_mod, "flash_attn_varlen_func", None)
+        monkeypatch.setattr(attention_mod, "_load_flash_attn_3_bindings", fail_load_flash_attn)
+        monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_AVAILABLE", False)
+        monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_IMPORT_ERROR", ImportError("flash_attn_interface missing"))
+        with pytest.raises(ImportError, match="flash_attn_interface"):
+            build_model(args, img_size=16)
 
 
 def test_pack_token_groups_roundtrip_preserves_order():

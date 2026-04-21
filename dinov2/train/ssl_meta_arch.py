@@ -18,14 +18,13 @@ from dinov2.fsdp import get_fsdp_wrapper, ShardedGradScaler, get_fsdp_modules, r
 
 from dinov2.models.vision_transformer import BlockChunk
 
-
-try:
-    from xformers.ops import fmha
-except ImportError:
-    raise AssertionError("xFormers is required for training")
-
-
 logger = logging.getLogger("dinov2")
+
+
+def _concat_and_split_head_inputs(tensor_list):
+    lengths = [tensor.shape[1] for tensor in tensor_list]
+    cat_inputs = torch.cat(tensor_list, dim=1)
+    return lengths, cat_inputs
 
 
 class SSLMetaArch(nn.Module):
@@ -266,8 +265,8 @@ class SSLMetaArch(nn.Module):
                 ]
 
         # 2: run
-        _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
-        outputs_list = _attn_bias.split(self.student.dino_head(cat_inputs))
+        split_lengths, cat_inputs = _concat_and_split_head_inputs(inputs_for_student_head_list)
+        outputs_list = list(self.student.dino_head(cat_inputs).split(split_lengths, dim=1))
 
         # 3a: local crops cls tokens
         student_local_cls_tokens_after_head = outputs_list.pop(0).squeeze(0)

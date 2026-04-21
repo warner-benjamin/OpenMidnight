@@ -8,6 +8,8 @@
 #   https://github.com/rwightman/pytorch-image-models/tree/master/timm/models/vision_transformer.py
 
 import logging
+import importlib
+import importlib.util
 import os
 import warnings
 from typing import Optional
@@ -18,32 +20,56 @@ from torch import nn, Tensor
 
 logger = logging.getLogger("dinov2")
 
-
-XFORMERS_ENABLED = os.environ.get("XFORMERS_DISABLED") is None
-try:
-    if XFORMERS_ENABLED:
-        from xformers.ops import memory_efficient_attention, unbind
-
-        XFORMERS_AVAILABLE = True
-        warnings.warn("xFormers is available (Attention)")
-    else:
-        warnings.warn("xFormers is disabled (Attention)")
-        raise ImportError
-except ImportError:
-    XFORMERS_AVAILABLE = False
-    warnings.warn("xFormers is not available (Attention)")
+flash_attn_func = None
+flash_attn_varlen_func = None
+FLASH_ATTN_3_AVAILABLE = False
+FLASH_ATTN_3_IMPORT_ERROR: Optional[ImportError] = None
+_XFORMERS_ATTENTION_OPS = None
+_XFORMERS_ATTENTION_IMPORT_ERROR: Optional[ImportError] = None
+_XFORMERS_ATTENTION_STATUS_REPORTED = False
 
 
-try:
-    from flash_attn_interface import flash_attn_func, flash_attn_varlen_func
+def _report_xformers_attention_status(message: str) -> None:
+    global _XFORMERS_ATTENTION_STATUS_REPORTED
+    if not _XFORMERS_ATTENTION_STATUS_REPORTED:
+        warnings.warn(message)
+        _XFORMERS_ATTENTION_STATUS_REPORTED = True
 
+
+def _load_xformers_attention_ops():
+    global _XFORMERS_ATTENTION_OPS, _XFORMERS_ATTENTION_IMPORT_ERROR
+    if _XFORMERS_ATTENTION_OPS is not None:
+        return _XFORMERS_ATTENTION_OPS
+    if os.environ.get("XFORMERS_DISABLED") is not None:
+        _XFORMERS_ATTENTION_IMPORT_ERROR = ImportError("xFormers is disabled (Attention)")
+        _report_xformers_attention_status("xFormers is disabled (Attention)")
+        raise _XFORMERS_ATTENTION_IMPORT_ERROR
+    try:
+        ops = importlib.import_module("xformers.ops")
+    except ImportError as exc:
+        _XFORMERS_ATTENTION_IMPORT_ERROR = exc
+        _report_xformers_attention_status("xFormers is not available (Attention)")
+        raise
+    _XFORMERS_ATTENTION_OPS = (ops.memory_efficient_attention, ops.unbind)
+    _report_xformers_attention_status("xFormers is available (Attention)")
+    return _XFORMERS_ATTENTION_OPS
+
+
+def _load_flash_attn_3_bindings():
+    global flash_attn_func, flash_attn_varlen_func, FLASH_ATTN_3_AVAILABLE, FLASH_ATTN_3_IMPORT_ERROR
+    if flash_attn_func is not None and flash_attn_varlen_func is not None:
+        return flash_attn_func, flash_attn_varlen_func
+    try:
+        module = importlib.import_module("flash_attn_interface")
+    except ImportError as exc:
+        FLASH_ATTN_3_AVAILABLE = False
+        FLASH_ATTN_3_IMPORT_ERROR = exc
+        raise
+    flash_attn_func = module.flash_attn_func
+    flash_attn_varlen_func = module.flash_attn_varlen_func
     FLASH_ATTN_3_AVAILABLE = True
-    FLASH_ATTN_3_IMPORT_ERROR: Optional[ImportError] = None
-except ImportError as exc:
-    FLASH_ATTN_3_AVAILABLE = False
-    FLASH_ATTN_3_IMPORT_ERROR = exc
-    flash_attn_func = None
-    flash_attn_varlen_func = None
+    FLASH_ATTN_3_IMPORT_ERROR = None
+    return flash_attn_func, flash_attn_varlen_func
 
 
 class Attention(nn.Module):
@@ -94,7 +120,9 @@ class Attention(nn.Module):
 
 class MemEffAttention(Attention):
     def forward(self, x: Tensor, attn_bias=None) -> Tensor:
-        if not XFORMERS_AVAILABLE:
+        try:
+            memory_efficient_attention, unbind = _load_xformers_attention_ops()
+        except ImportError:
             if attn_bias is not None:
                 raise AssertionError("xFormers is required for using nested tensors")
             return super().forward(x)
@@ -113,7 +141,9 @@ class MemEffAttention(Attention):
 
 
 def is_flash_attn_3_available() -> bool:
-    return FLASH_ATTN_3_AVAILABLE
+    if flash_attn_func is not None and flash_attn_varlen_func is not None:
+        return True
+    return importlib.util.find_spec("flash_attn_interface") is not None
 
 
 def get_attention_backend_eval_dtype(attention_backend: str):
@@ -123,12 +153,14 @@ def get_attention_backend_eval_dtype(attention_backend: str):
 
 
 def ensure_flash_attn_3_available() -> None:
-    if FLASH_ATTN_3_AVAILABLE:
+    try:
+        _load_flash_attn_3_bindings()
         return
-    raise ImportError(
-        "attention_backend='fa3' requires the flash_attn_interface package "
-        "with flash_attn_func and flash_attn_varlen_func available"
-    ) from FLASH_ATTN_3_IMPORT_ERROR
+    except ImportError as exc:
+        raise ImportError(
+            "attention_backend='fa3' requires the flash_attn_interface package "
+            "with flash_attn_func and flash_attn_varlen_func available"
+        ) from exc
 
 
 class FlashAttention3Parallel(Attention):
@@ -154,8 +186,9 @@ class FlashAttention3Parallel(Attention):
 
     def forward_dense(self, x: Tensor) -> Tensor:
         self._validate_runtime(x)
+        flash_attn_func_impl, _ = _load_flash_attn_3_bindings()
         q, k, v = self._reshape_qkv(x)
-        x = flash_attn_func(  # type: ignore[misc]
+        x = flash_attn_func_impl(  # type: ignore[misc]
             q,
             k,
             v,
@@ -169,8 +202,9 @@ class FlashAttention3Parallel(Attention):
         self._validate_runtime(x)
         if x.ndim != 2:
             raise AssertionError("Packed FA3 attention expects [total_tokens, dim] input")
+        _, flash_attn_varlen_func_impl = _load_flash_attn_3_bindings()
         q, k, v = self._reshape_qkv(x)
-        x = flash_attn_varlen_func(  # type: ignore[misc]
+        x = flash_attn_varlen_func_impl(  # type: ignore[misc]
             q,
             k,
             v,
