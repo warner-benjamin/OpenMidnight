@@ -267,9 +267,6 @@ class DinoVisionTransformer(nn.Module):
         else:
             yield from self.blocks
 
-    def _group_names_for_list_input(self, n_groups: int):
-        return [f"group_{idx}" for idx in range(n_groups)]
-
     def _to_feature_dict(self, x, masks):
         x_norm = self.norm(x)
         return {
@@ -295,7 +292,7 @@ class DinoVisionTransformer(nn.Module):
 
     def forward_features_list_fa3_parallel(self, x_list, masks_list):
         x_groups = [self.prepare_tokens_with_masks(x, masks) for x, masks in zip(x_list, masks_list)]
-        packed = pack_token_groups(x_groups, group_names=self._group_names_for_list_input(len(x_groups)))
+        packed = pack_token_groups(x_groups)
         for blk in self._iter_blocks():
             packed = blk(packed)
             if not isinstance(packed, PackedSequenceBatch):

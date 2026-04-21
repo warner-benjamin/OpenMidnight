@@ -64,7 +64,7 @@ class PackedSequenceBatch:
 
 
 @dataclass(frozen=True)
-class _PackedSequenceSlice:
+class PackedSequenceSlice:
     x: Tensor
     cu_seqlens: Tensor
     max_seqlen: int
@@ -315,7 +315,7 @@ def add_residual(x, brange, residual, residual_scale_factor, scaling_vector=None
     return torch.index_add(x_flat, 0, brange, residual, alpha=residual_scale_factor)
 
 
-def _gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) -> _PackedSequenceSlice:
+def _gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) -> PackedSequenceSlice:
     seq_lens = [packed.seq_lens[idx] for idx in seq_ids]
     max_seqlen = max(seq_lens, default=0)
     token_slices = []
@@ -325,7 +325,7 @@ def _gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) ->
         token_slices.append(packed.x[start:end])
     x = torch.cat(token_slices, dim=0) if token_slices else packed.x.new_empty((0, packed.x.shape[-1]))
     cu_seqlens = _build_cu_seqlens(seq_lens, packed.x.device)
-    return _PackedSequenceSlice(
+    return PackedSequenceSlice(
         x=x,
         cu_seqlens=cu_seqlens,
         max_seqlen=max_seqlen,
@@ -335,7 +335,7 @@ def _gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) ->
 
 def _scatter_add_sequencewise(
     full_packed: PackedSequenceBatch,
-    residual_packed: _PackedSequenceSlice,
+    residual_packed: PackedSequenceSlice,
     kept_seq_ids: List[int],
     kept_group_scales: List[float],
     scaling_vector: Optional[Tensor] = None,
@@ -355,7 +355,7 @@ def _scatter_add_sequencewise(
 
 def packed_drop_add_residual_stochastic_depth(
     packed: PackedSequenceBatch,
-    residual_func: Callable[[_PackedSequenceSlice], _PackedSequenceSlice],
+    residual_func: Callable[[PackedSequenceSlice], PackedSequenceSlice],
     sample_drop_ratio: float = 0.0,
     scaling_vector: Optional[Tensor] = None,
 ) -> PackedSequenceBatch:
@@ -497,7 +497,7 @@ class ParallelFA3Block(Block):
     def forward_packed(self, packed: PackedSequenceBatch) -> PackedSequenceBatch:
         if self.training and self.sample_drop_ratio > 0.0:
 
-            def attn_residual_func(subpacked: _PackedSequenceSlice) -> _PackedSequenceSlice:
+            def attn_residual_func(subpacked: PackedSequenceSlice) -> PackedSequenceSlice:
                 return replace(
                     subpacked,
                     x=self.attn.forward_packed(
@@ -507,7 +507,7 @@ class ParallelFA3Block(Block):
                     ),
                 )
 
-            def ffn_residual_func(subpacked: _PackedSequenceSlice) -> _PackedSequenceSlice:
+            def ffn_residual_func(subpacked: PackedSequenceSlice) -> PackedSequenceSlice:
                 return replace(subpacked, x=self.mlp(self.norm2(subpacked.x)))
 
             packed = packed_drop_add_residual_stochastic_depth(

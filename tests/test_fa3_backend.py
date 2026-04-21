@@ -106,11 +106,7 @@ def test_build_model_fa3_requires_flash_attn_interface(monkeypatch):
         drop_path_rate=0.0,
         drop_path_uniform=True,
     )
-    monkeypatch.setattr(attention_mod, "_FLASH_ATTN_FUNC", None)
-    monkeypatch.setattr(attention_mod, "_FLASH_ATTN_VARLEN_FUNC", None)
     monkeypatch.setattr(attention_mod, "_load_flash_attn_3_bindings", fail_load_flash_attn)
-    monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_AVAILABLE", False)
-    monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_IMPORT_ERROR", ImportError("flash_attn_interface missing"))
     with pytest.raises(ImportError, match="flash_attn_interface"):
         build_model(args, img_size=16)
 

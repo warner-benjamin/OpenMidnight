@@ -9,7 +9,6 @@
 
 import logging
 import importlib
-import importlib.util
 import os
 import warnings
 from typing import Optional
@@ -139,7 +138,11 @@ class MemEffAttention(Attention):
 def is_flash_attn_3_available() -> bool:
     if _FLASH_ATTN_FUNC is not None and _FLASH_ATTN_VARLEN_FUNC is not None:
         return True
-    return importlib.util.find_spec("flash_attn_interface") is not None
+    try:
+        _load_flash_attn_3_bindings()
+    except ImportError:
+        return False
+    return True
 
 
 def get_attention_backend_eval_dtype(attention_backend: str) -> Optional[torch.dtype]:

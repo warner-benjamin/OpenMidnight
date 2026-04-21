@@ -20,6 +20,7 @@ from dinov2.models.vision_transformer import BlockChunk
 
 logger = logging.getLogger("dinov2")
 
+
 class SSLMetaArch(nn.Module):
     def __init__(self, cfg):
         super().__init__()

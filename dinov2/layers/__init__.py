@@ -12,6 +12,7 @@ from .block import (
     CausalAttentionBlock,
     NestedTensorBlock,
     PackedSequenceBatch,
+    PackedSequenceSlice,
     ParallelFA3Block,
     pack_token_groups,
     unpack_token_groups,
