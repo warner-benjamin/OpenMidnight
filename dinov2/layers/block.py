@@ -67,6 +67,14 @@ class PackedSequenceBatch:
     group_tensor_shapes: List[Tuple[int, int]]
 
 
+@dataclass(frozen=True)
+class _PackedSequenceSlice:
+    x: Tensor
+    cu_seqlens: Tensor
+    max_seqlen: int
+    seq_lens: List[int]
+
+
 class Block(nn.Module):
     def __init__(
         self,
@@ -306,9 +314,7 @@ def add_residual(x, brange, residual, residual_scale_factor, scaling_vector=None
     return torch.index_add(x_flat, 0, brange, residual, alpha=residual_scale_factor)
 
 
-def gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) -> PackedSequenceBatch:
-    # This helper only keeps the metadata needed by scatter_add_sequencewise().
-    # It is not meant to preserve the original group layout for unpacking.
+def _gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) -> _PackedSequenceSlice:
     seq_lens = [packed.seq_lens[idx] for idx in seq_ids]
     max_seqlen = max(seq_lens, default=0)
     token_slices = []
@@ -321,20 +327,17 @@ def gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) -> 
     cu_seqlens[0] = 0
     if seq_lens:
         cu_seqlens[1:] = torch.tensor(seq_lens, device=packed.x.device, dtype=torch.int32).cumsum(dim=0)
-    return PackedSequenceBatch(
+    return _PackedSequenceSlice(
         x=x,
         cu_seqlens=cu_seqlens,
         max_seqlen=max_seqlen,
         seq_lens=seq_lens,
-        group_names=[],
-        group_seq_counts=[len(seq_ids)],
-        group_tensor_shapes=[],
     )
 
 
-def scatter_add_sequencewise(
+def _scatter_add_sequencewise(
     full_packed: PackedSequenceBatch,
-    residual_packed: PackedSequenceBatch,
+    residual_packed: _PackedSequenceSlice,
     kept_seq_ids: List[int],
     kept_group_scales: List[float],
     scaling_vector: Optional[Tensor] = None,
@@ -354,7 +357,7 @@ def scatter_add_sequencewise(
 
 def packed_drop_add_residual_stochastic_depth(
     packed: PackedSequenceBatch,
-    residual_func: Callable[[PackedSequenceBatch], PackedSequenceBatch],
+    residual_func: Callable[[_PackedSequenceSlice], _PackedSequenceSlice],
     sample_drop_ratio: float = 0.0,
     scaling_vector: Optional[Tensor] = None,
 ) -> PackedSequenceBatch:
@@ -367,9 +370,9 @@ def packed_drop_add_residual_stochastic_depth(
         kept_group_scales.extend([scale] * brange.numel())
         seq_base += group_count
 
-    subpacked = gather_packed_sequences(packed, kept_seq_ids)
+    subpacked = _gather_packed_sequences(packed, kept_seq_ids)
     residual_packed = residual_func(subpacked)
-    return scatter_add_sequencewise(
+    return _scatter_add_sequencewise(
         packed,
         residual_packed,
         kept_seq_ids=kept_seq_ids,
@@ -488,13 +491,15 @@ class NestedTensorBlock(Block):
 
 class ParallelFA3Block(Block):
     def __init__(self, *args, **kwargs) -> None:
+        if "attn_class" in kwargs:
+            raise AssertionError("ParallelFA3Block does not accept an explicit attn_class override")
         kwargs["attn_class"] = FlashAttention3Parallel
         super().__init__(*args, **kwargs)
 
     def forward_packed(self, packed: PackedSequenceBatch) -> PackedSequenceBatch:
         if self.training and self.sample_drop_ratio > 0.0:
 
-            def attn_residual_func(subpacked: PackedSequenceBatch) -> PackedSequenceBatch:
+            def attn_residual_func(subpacked: _PackedSequenceSlice) -> _PackedSequenceSlice:
                 return replace(
                     subpacked,
                     x=self.attn.forward_packed(
@@ -504,7 +509,7 @@ class ParallelFA3Block(Block):
                     ),
                 )
 
-            def ffn_residual_func(subpacked: PackedSequenceBatch) -> PackedSequenceBatch:
+            def ffn_residual_func(subpacked: _PackedSequenceSlice) -> _PackedSequenceSlice:
                 return replace(subpacked, x=self.mlp(self.norm2(subpacked.x)))
 
             packed = packed_drop_add_residual_stochastic_depth(
@@ -535,7 +540,7 @@ class ParallelFA3Block(Block):
         packed = replace(packed, x=packed.x + self.ls2(self.mlp(self.norm2(packed.x))))
         return packed
 
-    def forward(self, x_or_packed):
+    def forward(self, x_or_packed: Tensor | PackedSequenceBatch) -> Tensor | PackedSequenceBatch:
         if isinstance(x_or_packed, PackedSequenceBatch):
             return self.forward_packed(x_or_packed)
         if isinstance(x_or_packed, Tensor):

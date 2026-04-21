@@ -59,7 +59,6 @@ def make_synthetic_batch(cfg, scenario: str):
     batch_size = 2
     n_global_crops = 2
     n_local_crops = cfg.crops.local_crops_number
-    patch_tokens = (cfg.crops.global_crops_size // cfg.student.patch_size) ** 2
 
     torch.manual_seed(BATCH_SEED)
     torch.cuda.manual_seed_all(BATCH_SEED)
@@ -79,6 +78,7 @@ def make_synthetic_batch(cfg, scenario: str):
         dtype=torch.float16,
     )
     if scenario == "ibot":
+        patch_tokens = (cfg.crops.global_crops_size // cfg.student.patch_size) ** 2
         collated_masks = torch.tensor(
             [
                 [True, False, False, True],
@@ -96,6 +96,7 @@ def make_synthetic_batch(cfg, scenario: str):
             .to(dtype=torch.float32)
         )
     else:
+        patch_tokens = (cfg.crops.global_crops_size // cfg.student.patch_size) ** 2
         collated_masks = torch.zeros(batch_size * n_global_crops, patch_tokens, dtype=torch.bool)
         mask_indices_list = torch.empty(0, dtype=torch.long)
         masks_weight = torch.empty(0, dtype=torch.float32)

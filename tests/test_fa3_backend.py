@@ -42,7 +42,7 @@ def _fake_flash_attn_varlen(
     causal=False,
     **kwargs,
 ):
-    del max_seqlen_q, max_seqlen_k, softmax_scale
+    _ = (max_seqlen_q, max_seqlen_k, softmax_scale)
     outputs = []
     n_sequences = cu_seqlens_q.numel() - 1
     for idx in range(n_sequences):
