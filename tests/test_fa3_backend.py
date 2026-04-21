@@ -17,6 +17,7 @@ from dinov2.layers.block import (
     packed_drop_add_residual_stochastic_depth,
     unpack_token_groups,
 )
+from dinov2.loss import ibot_patch_loss as ibot_patch_loss_mod
 from dinov2.models import build_model
 from dinov2.models.vision_transformer import DinoVisionTransformer
 
@@ -219,6 +220,54 @@ def test_fa3_rejects_attention_dropout(fake_fa3):
 def test_eval_dtype_policy_uses_fp16_for_fa3(fake_fa3):
     assert get_attention_backend_eval_dtype("fa3") == torch.float16
     assert get_attention_backend_eval_dtype("memeff") is None
+
+
+def test_ibot_loss_falls_back_when_xformers_cross_entropy_is_missing(monkeypatch):
+    class FakeOps:
+        pass
+
+    monkeypatch.setattr(ibot_patch_loss_mod, "_XFORMERS_CROSS_ENTROPY", None)
+    monkeypatch.setattr(ibot_patch_loss_mod.importlib, "import_module", lambda name: FakeOps())
+
+    teacher = torch.tensor([[0.6, 0.4], [0.3, 0.7]], dtype=torch.float32)
+    student = torch.tensor([[0.2, -0.1], [0.5, 0.4]], dtype=torch.float32)
+
+    loss = ibot_patch_loss_mod.lossfunc(teacher, student, temp=0.1)
+    expected = torch.sum(teacher * torch.log_softmax(student / 0.1, dim=-1), dim=-1)
+    torch.testing.assert_close(loss, expected)
+
+
+def test_ibot_loss_honors_xformers_disabled_env(monkeypatch):
+    monkeypatch.setattr(ibot_patch_loss_mod, "_XFORMERS_CROSS_ENTROPY", None)
+    monkeypatch.setenv("XFORMERS_DISABLED", "1")
+    monkeypatch.setattr(
+        ibot_patch_loss_mod.importlib,
+        "import_module",
+        lambda name: (_ for _ in ()).throw(AssertionError("xformers import should be skipped")),
+    )
+
+    teacher = torch.tensor([[0.4, 0.6]], dtype=torch.float32)
+    student = torch.tensor([[0.1, -0.2]], dtype=torch.float32)
+
+    loss = ibot_patch_loss_mod.lossfunc(teacher, student, temp=0.2)
+    expected = torch.sum(teacher * torch.log_softmax(student / 0.2, dim=-1), dim=-1)
+    torch.testing.assert_close(loss, expected)
+
+
+def test_ibot_loss_env_override_ignores_cached_xformers_cross_entropy(monkeypatch):
+    monkeypatch.setenv("XFORMERS_DISABLED", "1")
+    monkeypatch.setattr(
+        ibot_patch_loss_mod,
+        "_XFORMERS_CROSS_ENTROPY",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("cached xformers CE should be ignored")),
+    )
+
+    teacher = torch.tensor([[0.7, 0.3]], dtype=torch.float32)
+    student = torch.tensor([[0.4, -0.5]], dtype=torch.float32)
+
+    loss = ibot_patch_loss_mod.lossfunc(teacher, student, temp=0.3)
+    expected = torch.sum(teacher * torch.log_softmax(student / 0.3, dim=-1), dim=-1)
+    torch.testing.assert_close(loss, expected)
 
 
 def test_parallel_fa3_block_packed_matches_separate_execution(fake_fa3):

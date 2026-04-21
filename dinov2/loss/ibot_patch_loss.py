@@ -9,26 +9,41 @@ import torch.nn.functional as F
 from torch import nn
 
 import logging
+import importlib
+import os
 
 
 logger = logging.getLogger("dinov2")
 
 
-try:
-    from xformers.ops import cross_entropy
+_XFORMERS_CROSS_ENTROPY = None
 
-    def lossfunc(t, s, temp):
-        s = s.float()
-        t = t.float()
-        if s.ndim == 2:
-            return -cross_entropy(s.unsqueeze(0), t.unsqueeze(0), temp, bw_inplace=True).squeeze(0)
-        elif s.ndim == 3:
-            return -cross_entropy(s, t, temp, bw_inplace=True)
 
-except ImportError:
+def _load_xformers_cross_entropy():
+    global _XFORMERS_CROSS_ENTROPY
+    if os.environ.get("XFORMERS_DISABLED") is not None:
+        return None
+    if _XFORMERS_CROSS_ENTROPY is not None:
+        return _XFORMERS_CROSS_ENTROPY
+    try:
+        ops = importlib.import_module("xformers.ops")
+        cross_entropy = ops.cross_entropy
+    except (ImportError, AttributeError):
+        return None
+    _XFORMERS_CROSS_ENTROPY = cross_entropy
+    return _XFORMERS_CROSS_ENTROPY
 
-    def lossfunc(t, s, temp):
+
+def lossfunc(t, s, temp):
+    cross_entropy = _load_xformers_cross_entropy()
+    if cross_entropy is None:
         return torch.sum(t * F.log_softmax(s / temp, dim=-1), dim=-1)
+    s = s.float()
+    t = t.float()
+    if s.ndim == 2:
+        return -cross_entropy(s.unsqueeze(0), t.unsqueeze(0), temp, bw_inplace=True).squeeze(0)
+    elif s.ndim == 3:
+        return -cross_entropy(s, t, temp, bw_inplace=True)
 
 
 class iBOTPatchLoss(nn.Module):
