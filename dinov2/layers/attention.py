@@ -25,33 +25,29 @@ _FLASH_ATTN_VARLEN_FUNC = None
 FLASH_ATTN_3_AVAILABLE = False
 FLASH_ATTN_3_IMPORT_ERROR: Optional[ImportError] = None
 _XFORMERS_ATTENTION_OPS = None
-_XFORMERS_ATTENTION_IMPORT_ERROR: Optional[ImportError] = None
 _XFORMERS_ATTENTION_STATUS_REPORTED = False
 
 
-def _report_xformers_attention_status(message: str) -> None:
-    global _XFORMERS_ATTENTION_STATUS_REPORTED
-    if not _XFORMERS_ATTENTION_STATUS_REPORTED:
-        warnings.warn(message)
-        _XFORMERS_ATTENTION_STATUS_REPORTED = True
-
-
 def _load_xformers_attention_ops():
-    global _XFORMERS_ATTENTION_OPS, _XFORMERS_ATTENTION_IMPORT_ERROR
+    global _XFORMERS_ATTENTION_OPS, _XFORMERS_ATTENTION_STATUS_REPORTED
     if _XFORMERS_ATTENTION_OPS is not None:
         return _XFORMERS_ATTENTION_OPS
     if os.environ.get("XFORMERS_DISABLED") is not None:
-        _XFORMERS_ATTENTION_IMPORT_ERROR = ImportError("xFormers is disabled (Attention)")
-        _report_xformers_attention_status("xFormers is disabled (Attention)")
-        raise _XFORMERS_ATTENTION_IMPORT_ERROR
+        if not _XFORMERS_ATTENTION_STATUS_REPORTED:
+            warnings.warn("xFormers is disabled (Attention)")
+            _XFORMERS_ATTENTION_STATUS_REPORTED = True
+        raise ImportError("xFormers is disabled (Attention)")
     try:
         ops = importlib.import_module("xformers.ops")
-    except ImportError as exc:
-        _XFORMERS_ATTENTION_IMPORT_ERROR = exc
-        _report_xformers_attention_status("xFormers is not available (Attention)")
+    except ImportError:
+        if not _XFORMERS_ATTENTION_STATUS_REPORTED:
+            warnings.warn("xFormers is not available (Attention)")
+            _XFORMERS_ATTENTION_STATUS_REPORTED = True
         raise
     _XFORMERS_ATTENTION_OPS = (ops.memory_efficient_attention, ops.unbind)
-    _report_xformers_attention_status("xFormers is available (Attention)")
+    if not _XFORMERS_ATTENTION_STATUS_REPORTED:
+        warnings.warn("xFormers is available (Attention)")
+        _XFORMERS_ATTENTION_STATUS_REPORTED = True
     return _XFORMERS_ATTENTION_OPS
 
 

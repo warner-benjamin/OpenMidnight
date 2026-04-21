@@ -36,13 +36,12 @@ def _fake_flash_attn_varlen(
     v,
     cu_seqlens_q,
     cu_seqlens_k,
-    max_seqlen_q,
-    max_seqlen_k,
-    softmax_scale=None,
+    _max_seqlen_q,
+    _max_seqlen_k,
+    _softmax_scale=None,
     causal=False,
     **kwargs,
 ):
-    _ = (max_seqlen_q, max_seqlen_k, softmax_scale)
     outputs = []
     n_sequences = cu_seqlens_q.numel() - 1
     for idx in range(n_sequences):
@@ -88,7 +87,7 @@ def _make_small_vit(attention_backend="memeff", num_register_tokens=0, block_chu
     )
 
 
-def test_build_model_fa3_requires_flash_attn_interface():
+def test_build_model_fa3_requires_flash_attn_interface(monkeypatch):
     def fail_load_flash_attn():
         raise ImportError("flash_attn_interface missing")
     args = SimpleNamespace(
@@ -107,14 +106,13 @@ def test_build_model_fa3_requires_flash_attn_interface():
         drop_path_rate=0.0,
         drop_path_uniform=True,
     )
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(attention_mod, "_FLASH_ATTN_FUNC", None)
-        monkeypatch.setattr(attention_mod, "_FLASH_ATTN_VARLEN_FUNC", None)
-        monkeypatch.setattr(attention_mod, "_load_flash_attn_3_bindings", fail_load_flash_attn)
-        monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_AVAILABLE", False)
-        monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_IMPORT_ERROR", ImportError("flash_attn_interface missing"))
-        with pytest.raises(ImportError, match="flash_attn_interface"):
-            build_model(args, img_size=16)
+    monkeypatch.setattr(attention_mod, "_FLASH_ATTN_FUNC", None)
+    monkeypatch.setattr(attention_mod, "_FLASH_ATTN_VARLEN_FUNC", None)
+    monkeypatch.setattr(attention_mod, "_load_flash_attn_3_bindings", fail_load_flash_attn)
+    monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_AVAILABLE", False)
+    monkeypatch.setattr(attention_mod, "FLASH_ATTN_3_IMPORT_ERROR", ImportError("flash_attn_interface missing"))
+    with pytest.raises(ImportError, match="flash_attn_interface"):
+        build_model(args, img_size=16)
 
 
 def test_pack_token_groups_roundtrip_preserves_order():

@@ -268,8 +268,6 @@ class DinoVisionTransformer(nn.Module):
             yield from self.blocks
 
     def _group_names_for_list_input(self, n_groups: int):
-        if n_groups == 2:
-            return ["global", "local"]
         return [f"group_{idx}" for idx in range(n_groups)]
 
     def _to_feature_dict(self, x, masks):
@@ -291,7 +289,7 @@ class DinoVisionTransformer(nn.Module):
 
     def forward_features_list_nested(self, x_list, masks_list):
         x = [self.prepare_tokens_with_masks(x, masks) for x, masks in zip(x_list, masks_list)]
-        for blk in self.blocks:
+        for blk in self._iter_blocks():
             x = blk(x)
         return [self._to_feature_dict(tokens, masks) for tokens, masks in zip(x, masks_list)]
 

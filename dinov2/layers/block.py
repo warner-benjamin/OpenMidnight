@@ -26,33 +26,29 @@ from .mlp import Mlp
 logger = logging.getLogger("dinov2")
 
 _XFORMERS_FMHA = None
-_XFORMERS_BLOCK_IMPORT_ERROR: Optional[ImportError] = None
 _XFORMERS_BLOCK_STATUS_REPORTED = False
 
 
-def _report_xformers_block_status(message: str) -> None:
-    global _XFORMERS_BLOCK_STATUS_REPORTED
-    if not _XFORMERS_BLOCK_STATUS_REPORTED:
-        warnings.warn(message)
-        _XFORMERS_BLOCK_STATUS_REPORTED = True
-
-
 def _load_xformers_fmha():
-    global _XFORMERS_FMHA, _XFORMERS_BLOCK_IMPORT_ERROR
+    global _XFORMERS_FMHA, _XFORMERS_BLOCK_STATUS_REPORTED
     if _XFORMERS_FMHA is not None:
         return _XFORMERS_FMHA
     if os.environ.get("XFORMERS_DISABLED") is not None:
-        _XFORMERS_BLOCK_IMPORT_ERROR = ImportError("xFormers is disabled (Block)")
-        _report_xformers_block_status("xFormers is disabled (Block)")
-        raise _XFORMERS_BLOCK_IMPORT_ERROR
+        if not _XFORMERS_BLOCK_STATUS_REPORTED:
+            warnings.warn("xFormers is disabled (Block)")
+            _XFORMERS_BLOCK_STATUS_REPORTED = True
+        raise ImportError("xFormers is disabled (Block)")
     try:
         ops = importlib.import_module("xformers.ops")
-    except ImportError as exc:
-        _XFORMERS_BLOCK_IMPORT_ERROR = exc
-        _report_xformers_block_status("xFormers is not available (Block)")
+    except ImportError:
+        if not _XFORMERS_BLOCK_STATUS_REPORTED:
+            warnings.warn("xFormers is not available (Block)")
+            _XFORMERS_BLOCK_STATUS_REPORTED = True
         raise
     _XFORMERS_FMHA = ops.fmha
-    _report_xformers_block_status("xFormers is available (Block)")
+    if not _XFORMERS_BLOCK_STATUS_REPORTED:
+        warnings.warn("xFormers is available (Block)")
+        _XFORMERS_BLOCK_STATUS_REPORTED = True
     return _XFORMERS_FMHA
 
 
@@ -73,6 +69,14 @@ class _PackedSequenceSlice:
     cu_seqlens: Tensor
     max_seqlen: int
     seq_lens: List[int]
+
+
+def _build_cu_seqlens(seq_lens: List[int], device: torch.device) -> Tensor:
+    cu_seqlens = torch.empty(len(seq_lens) + 1, device=device, dtype=torch.int32)
+    cu_seqlens[0] = 0
+    if seq_lens:
+        cu_seqlens[1:] = torch.tensor(seq_lens, device=device, dtype=torch.int32).cumsum(dim=0)
+    return cu_seqlens
 
 
 class Block(nn.Module):
@@ -179,10 +183,7 @@ def pack_token_groups(x_groups: List[Tensor], group_names: Optional[List[str]] =
         group_tensor_shapes.append((batch_size, seq_len))
 
     total_tokens = sum(seq_lens)
-    cu_seqlens = torch.empty(len(seq_lens) + 1, device=device, dtype=torch.int32)
-    cu_seqlens[0] = 0
-    if seq_lens:
-        cu_seqlens[1:] = torch.tensor(seq_lens, device=device, dtype=torch.int32).cumsum(dim=0)
+    cu_seqlens = _build_cu_seqlens(seq_lens, device)
     x = torch.cat(flat_groups, dim=0) if total_tokens > 0 else x_groups[0].new_empty((0, dim))
     max_seqlen = max(seq_lens, default=0)
     return PackedSequenceBatch(
@@ -323,10 +324,7 @@ def _gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) ->
         end = int(packed.cu_seqlens[idx + 1].item())
         token_slices.append(packed.x[start:end])
     x = torch.cat(token_slices, dim=0) if token_slices else packed.x.new_empty((0, packed.x.shape[-1]))
-    cu_seqlens = torch.empty(len(seq_lens) + 1, device=packed.x.device, dtype=torch.int32)
-    cu_seqlens[0] = 0
-    if seq_lens:
-        cu_seqlens[1:] = torch.tensor(seq_lens, device=packed.x.device, dtype=torch.int32).cumsum(dim=0)
+    cu_seqlens = _build_cu_seqlens(seq_lens, packed.x.device)
     return _PackedSequenceSlice(
         x=x,
         cu_seqlens=cu_seqlens,

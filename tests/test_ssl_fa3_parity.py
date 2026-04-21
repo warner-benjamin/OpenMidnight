@@ -96,8 +96,8 @@ def test_ssl_forward_backward_parity_memeff_vs_fa3(
         fa3_run = _run_ssl_subprocess("fa3", scenario, fa3_path)
         assert fa3_run.returncode == 0, fa3_run.stderr or fa3_run.stdout
 
-        memeff = torch.load(memeff_path, map_location="cpu")
-        fa3 = torch.load(fa3_path, map_location="cpu")
+        memeff = torch.load(memeff_path, map_location="cpu", weights_only=True)
+        fa3 = torch.load(fa3_path, map_location="cpu", weights_only=True)
 
     _assert_named_tensors_close(memeff["initial_student"], fa3["initial_student"], rtol=0.0, atol=0.0)
     _assert_named_tensors_close(memeff["loss_dict"], fa3["loss_dict"], rtol=loss_rtol, atol=loss_atol)
