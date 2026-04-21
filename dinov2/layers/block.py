@@ -7,8 +7,8 @@
 #   https://github.com/facebookresearch/dino/blob/master/vision_transformer.py
 #   https://github.com/rwightman/pytorch-image-models/tree/master/timm/layers/patch_embed.py
 
-import logging
 import importlib
+import logging
 import os
 import warnings
 from dataclasses import dataclass, replace

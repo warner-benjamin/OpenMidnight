@@ -21,6 +21,8 @@ _XFORMERS_CROSS_ENTROPY = None
 
 def _load_xformers_cross_entropy():
     global _XFORMERS_CROSS_ENTROPY
+    # Unlike the attention loaders, this returns None so lossfunc can fall back
+    # directly to the pure PyTorch implementation.
     if os.environ.get("XFORMERS_DISABLED") is not None:
         return None
     if _XFORMERS_CROSS_ENTROPY is not None:

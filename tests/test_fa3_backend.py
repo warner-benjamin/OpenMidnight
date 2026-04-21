@@ -39,7 +39,7 @@ def _fake_flash_attn_varlen(
     cu_seqlens_k,
     _max_seqlen_q,
     _max_seqlen_k,
-    _softmax_scale=None,
+    softmax_scale=None,
     causal=False,
     **kwargs,
 ):
