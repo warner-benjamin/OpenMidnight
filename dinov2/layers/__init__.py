@@ -8,5 +8,12 @@ from .layer_scale import LayerScale
 from .mlp import Mlp
 from .patch_embed import PatchEmbed
 from .swiglu_ffn import SwiGLUFFN, SwiGLUFFNFused, SwiGLUFFNAligned
-from .block import NestedTensorBlock, CausalAttentionBlock
-from .attention import Attention, MemEffAttention
+from .block import (
+    CausalAttentionBlock,
+    NestedTensorBlock,
+    PackedSequenceBatch,
+    ParallelFA3Block,
+    pack_token_groups,
+    unpack_token_groups,
+)
+from .attention import Attention, FlashAttention3Parallel, MemEffAttention

@@ -18,10 +18,30 @@ import torch.nn as nn
 import torch.utils.checkpoint
 from torch.nn.init import trunc_normal_
 
-from dinov2.layers import Mlp, PatchEmbed, SwiGLUFFNFused, MemEffAttention, NestedTensorBlock as Block
+from dinov2.layers import (
+    MemEffAttention,
+    Mlp,
+    NestedTensorBlock,
+    PackedSequenceBatch,
+    ParallelFA3Block,
+    PatchEmbed,
+    SwiGLUFFNFused,
+    pack_token_groups,
+    unpack_token_groups,
+)
+from dinov2.layers.attention import ensure_flash_attn_3_available
 
 
 logger = logging.getLogger("dinov2")
+
+
+def _resolve_block_fn(attention_backend: str):
+    if attention_backend == "memeff":
+        return partial(NestedTensorBlock, attn_class=MemEffAttention)
+    if attention_backend == "fa3":
+        ensure_flash_attn_3_available()
+        return partial(ParallelFA3Block)
+    raise AssertionError(f"Unsupported attention backend: {attention_backend}")
 
 
 def named_apply(fn: Callable, module: nn.Module, name="", depth_first=True, include_root=False) -> nn.Module:
@@ -60,12 +80,13 @@ class DinoVisionTransformer(nn.Module):
         init_values=None,  # for layerscale: None or 0 => no layerscale
         embed_layer=PatchEmbed,
         act_layer=nn.GELU,
-        block_fn=Block,
+        block_fn=None,
         ffn_layer="mlp",
         block_chunks=1,
         num_register_tokens=0,
         interpolate_antialias=False,
         interpolate_offset=0.1,
+        attention_backend="memeff",
     ):
         """
         Args:
@@ -94,6 +115,10 @@ class DinoVisionTransformer(nn.Module):
         """
         super().__init__()
         norm_layer = partial(nn.LayerNorm, eps=1e-6)
+        if block_fn is None:
+            block_fn = _resolve_block_fn(attention_backend)
+        if attention_backend == "fa3" and block_chunks > 0:
+            raise AssertionError("attention_backend='fa3' currently requires block_chunks == 0")
 
         self.num_features = self.embed_dim = embed_dim  # num_features for consistency with other models
         self.num_tokens = 1
@@ -103,6 +128,7 @@ class DinoVisionTransformer(nn.Module):
         self.num_register_tokens = num_register_tokens
         self.interpolate_antialias = interpolate_antialias
         self.interpolate_offset = interpolate_offset
+        self.attention_backend = attention_backend
 
         self.patch_embed = embed_layer(img_size=img_size, patch_size=patch_size, in_chans=in_chans, embed_dim=embed_dim)
         num_patches = self.patch_embed.num_patches
@@ -232,35 +258,21 @@ class DinoVisionTransformer(nn.Module):
 
         return x
 
-    def forward_features_list(self, x_list, masks_list):
-        x = [self.prepare_tokens_with_masks(x, masks) for x, masks in zip(x_list, masks_list)]
-        for blk in self.blocks:
-            x = blk(x)
+    def _iter_blocks(self):
+        if self.chunked_blocks:
+            for block_chunk in self.blocks:
+                for blk in block_chunk:
+                    if not isinstance(blk, nn.Identity):
+                        yield blk
+        else:
+            yield from self.blocks
 
-        all_x = x
-        output = []
-        for x, masks in zip(all_x, masks_list):
-            x_norm = self.norm(x)
-            output.append(
-                {
-                    "x_norm_clstoken": x_norm[:, 0],
-                    "x_norm_regtokens": x_norm[:, 1 : self.num_register_tokens + 1],
-                    "x_norm_patchtokens": x_norm[:, self.num_register_tokens + 1 :],
-                    "x_prenorm": x,
-                    "masks": masks,
-                }
-            )
-        return output
+    def _group_names_for_list_input(self, n_groups: int):
+        if n_groups == 2:
+            return ["global", "local"]
+        return [f"group_{idx}" for idx in range(n_groups)]
 
-    def forward_features(self, x, masks=None):
-        if isinstance(x, list):
-            return self.forward_features_list(x, masks)
-
-        x = self.prepare_tokens_with_masks(x, masks)
-
-        for blk in self.blocks:
-            x = blk(x)
-
+    def _to_feature_dict(self, x, masks):
         x_norm = self.norm(x)
         return {
             "x_norm_clstoken": x_norm[:, 0],
@@ -269,6 +281,40 @@ class DinoVisionTransformer(nn.Module):
             "x_prenorm": x,
             "masks": masks,
         }
+
+    def forward_features_list(self, x_list, masks_list):
+        if masks_list is None:
+            masks_list = [None] * len(x_list)
+        if self.attention_backend == "fa3":
+            return self.forward_features_list_fa3_parallel(x_list, masks_list)
+        return self.forward_features_list_memeff(x_list, masks_list)
+
+    def forward_features_list_memeff(self, x_list, masks_list):
+        x = [self.prepare_tokens_with_masks(x, masks) for x, masks in zip(x_list, masks_list)]
+        for blk in self.blocks:
+            x = blk(x)
+        return [self._to_feature_dict(tokens, masks) for tokens, masks in zip(x, masks_list)]
+
+    def forward_features_list_fa3_parallel(self, x_list, masks_list):
+        x_groups = [self.prepare_tokens_with_masks(x, masks) for x, masks in zip(x_list, masks_list)]
+        packed = pack_token_groups(x_groups, group_names=self._group_names_for_list_input(len(x_groups)))
+        for blk in self._iter_blocks():
+            packed = blk(packed)
+            if not isinstance(packed, PackedSequenceBatch):
+                raise AssertionError("FA3 list path expects packed block outputs")
+        all_x = unpack_token_groups(packed)
+        return [self._to_feature_dict(tokens, masks) for tokens, masks in zip(all_x, masks_list)]
+
+    def forward_features(self, x, masks=None):
+        if isinstance(x, list):
+            return self.forward_features_list(x, masks)
+
+        x = self.prepare_tokens_with_masks(x, masks)
+
+        for blk in self._iter_blocks():
+            x = blk(x)
+
+        return self._to_feature_dict(x, masks)
 
     def _get_intermediate_layers_not_chunked(self, x, n=1):
         x = self.prepare_tokens_with_masks(x)
@@ -339,13 +385,14 @@ def init_weights_vit_timm(module: nn.Module, name: str = ""):
 
 
 def vit_small(patch_size=16, num_register_tokens=0, **kwargs):
+    attention_backend = kwargs.get("attention_backend", "memeff")
     model = DinoVisionTransformer(
         patch_size=patch_size,
         embed_dim=384,
         depth=12,
         num_heads=6,
         mlp_ratio=4,
-        block_fn=partial(Block, attn_class=MemEffAttention),
+        block_fn=_resolve_block_fn(attention_backend),
         num_register_tokens=num_register_tokens,
         **kwargs,
     )
@@ -353,13 +400,14 @@ def vit_small(patch_size=16, num_register_tokens=0, **kwargs):
 
 
 def vit_base(patch_size=16, num_register_tokens=0, **kwargs):
+    attention_backend = kwargs.get("attention_backend", "memeff")
     model = DinoVisionTransformer(
         patch_size=patch_size,
         embed_dim=768,
         depth=12,
         num_heads=12,
         mlp_ratio=4,
-        block_fn=partial(Block, attn_class=MemEffAttention),
+        block_fn=_resolve_block_fn(attention_backend),
         num_register_tokens=num_register_tokens,
         **kwargs,
     )
@@ -367,13 +415,14 @@ def vit_base(patch_size=16, num_register_tokens=0, **kwargs):
 
 
 def vit_large(patch_size=16, num_register_tokens=0, **kwargs):
+    attention_backend = kwargs.get("attention_backend", "memeff")
     model = DinoVisionTransformer(
         patch_size=patch_size,
         embed_dim=1024,
         depth=24,
         num_heads=16,
         mlp_ratio=4,
-        block_fn=partial(Block, attn_class=MemEffAttention),
+        block_fn=_resolve_block_fn(attention_backend),
         num_register_tokens=num_register_tokens,
         **kwargs,
     )
@@ -384,13 +433,14 @@ def vit_giant2(patch_size=16, num_register_tokens=0, **kwargs):
     """
     Close to ViT-giant, with embed-dim 1536 and 24 heads => embed-dim per head 64
     """
+    attention_backend = kwargs.get("attention_backend", "memeff")
     model = DinoVisionTransformer(
         patch_size=patch_size,
         embed_dim=1536,
         depth=40,
         num_heads=24,
         mlp_ratio=4,
-        block_fn=partial(Block, attn_class=MemEffAttention),
+        block_fn=_resolve_block_fn(attention_backend),
         num_register_tokens=num_register_tokens,
         **kwargs,
     )

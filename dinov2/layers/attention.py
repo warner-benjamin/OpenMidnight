@@ -10,6 +10,7 @@
 import logging
 import os
 import warnings
+from typing import Optional
 
 import torch
 from torch import nn, Tensor
@@ -31,6 +32,18 @@ try:
 except ImportError:
     XFORMERS_AVAILABLE = False
     warnings.warn("xFormers is not available (Attention)")
+
+
+try:
+    from flash_attn_interface import flash_attn_func, flash_attn_varlen_func
+
+    FLASH_ATTN_3_AVAILABLE = True
+    FLASH_ATTN_3_IMPORT_ERROR: Optional[ImportError] = None
+except ImportError as exc:
+    FLASH_ATTN_3_AVAILABLE = False
+    FLASH_ATTN_3_IMPORT_ERROR = exc
+    flash_attn_func = None
+    flash_attn_varlen_func = None
 
 
 class Attention(nn.Module):
@@ -97,3 +110,70 @@ class MemEffAttention(Attention):
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
+
+
+def is_flash_attn_3_available() -> bool:
+    return FLASH_ATTN_3_AVAILABLE
+
+
+def ensure_flash_attn_3_available() -> None:
+    if FLASH_ATTN_3_AVAILABLE:
+        return
+    raise ImportError(
+        "attention_backend='fa3' requires the flash_attn_interface package "
+        "with flash_attn_func and flash_attn_varlen_func available"
+    ) from FLASH_ATTN_3_IMPORT_ERROR
+
+
+class FlashAttention3Parallel(Attention):
+    def _validate_runtime(self, x: Tensor) -> None:
+        ensure_flash_attn_3_available()
+        if x.device.type != "cuda":
+            raise AssertionError("attention_backend='fa3' requires CUDA tensors")
+        if x.dtype not in (torch.float16, torch.bfloat16):
+            raise AssertionError("attention_backend='fa3' requires fp16 or bf16 tensors")
+
+    def _reshape_qkv(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        qkv = self.qkv(x).reshape(*x.shape[:-1], 3, self.num_heads, self.dim // self.num_heads)
+        return torch.unbind(qkv, dim=-3)
+
+    def _project_output(self, x: Tensor) -> Tensor:
+        x = x.reshape(*x.shape[:-2], self.dim)
+        return self.proj_drop(self.proj(x))
+
+    def forward_dense(self, x: Tensor) -> Tensor:
+        self._validate_runtime(x)
+        q, k, v = self._reshape_qkv(x)
+        x = flash_attn_func(  # type: ignore[misc]
+            q,
+            k,
+            v,
+            softmax_scale=self.scale,
+            causal=False,
+            window_size=(-1, -1),
+        )
+        return self._project_output(x)
+
+    def forward_packed(self, x: Tensor, *, cu_seqlens: Tensor, max_seqlen: int) -> Tensor:
+        self._validate_runtime(x)
+        if x.ndim != 2:
+            raise AssertionError("Packed FA3 attention expects [total_tokens, dim] input")
+        q, k, v = self._reshape_qkv(x)
+        x = flash_attn_varlen_func(  # type: ignore[misc]
+            q,
+            k,
+            v,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            softmax_scale=self.scale,
+            causal=False,
+            window_size=(-1, -1),
+        )
+        return self._project_output(x)
+
+    def forward(self, x: Tensor, attn_bias=None) -> Tensor:
+        if attn_bias is not None:
+            raise AssertionError("FlashAttention3Parallel does not accept attn_bias")
+        return self.forward_dense(x)

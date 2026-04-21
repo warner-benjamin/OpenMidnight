@@ -5,6 +5,8 @@
 
 import logging
 
+from dinov2.layers.attention import ensure_flash_attn_3_available
+
 from . import vision_transformer as vits
 
 
@@ -12,7 +14,14 @@ logger = logging.getLogger("dinov2")
 
 
 def build_model(args, only_teacher=False, img_size=224):
-    args.arch = args.arch.removesuffix("_memeff")
+    attention_backend = getattr(args, "attention_backend", "memeff")
+    if args.arch.endswith("_memeff"):
+        if attention_backend != "memeff":
+            raise AssertionError("Use student.attention_backend for backend selection instead of _memeff arch suffix")
+        logger.warning("Architecture suffix '_memeff' is deprecated; use student.attention_backend='memeff'")
+        args.arch = args.arch.removesuffix("_memeff")
+    if attention_backend == "fa3":
+        ensure_flash_attn_3_available()
     if "vit" in args.arch:
         vit_kwargs = dict(
             img_size=img_size,
@@ -26,6 +35,7 @@ def build_model(args, only_teacher=False, img_size=224):
             num_register_tokens=args.num_register_tokens,
             interpolate_offset=args.interpolate_offset,
             interpolate_antialias=args.interpolate_antialias,
+            attention_backend=attention_backend,
         )
         teacher = vits.__dict__[args.arch](**vit_kwargs)
         if only_teacher:

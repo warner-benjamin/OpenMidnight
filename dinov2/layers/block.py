@@ -9,13 +9,14 @@
 
 import logging
 import os
+from dataclasses import dataclass, replace
 from typing import Callable, List, Any, Tuple, Dict, Optional
 import warnings
 
 import torch
 from torch import nn, Tensor
 
-from .attention import Attention, MemEffAttention
+from .attention import Attention, FlashAttention3Parallel, MemEffAttention
 from .drop_path import DropPath
 from .layer_scale import LayerScale
 from .mlp import Mlp
@@ -36,8 +37,18 @@ try:
         raise ImportError
 except ImportError:
     XFORMERS_AVAILABLE = False
-
     warnings.warn("xFormers is not available (Block)")
+
+
+@dataclass(frozen=True)
+class PackedSequenceBatch:
+    x: Tensor
+    cu_seqlens: Tensor
+    max_seqlen: int
+    seq_lens: List[int]
+    group_names: List[str]
+    group_seq_counts: List[int]
+    group_tensor_shapes: List[Tuple[int, int]]
 
 
 class Block(nn.Module):
@@ -112,6 +123,64 @@ class Block(nn.Module):
             x = x + attn_residual_func(x)
             x = x + ffn_residual_func(x)
         return x
+
+
+def pack_token_groups(x_groups: List[Tensor], group_names: Optional[List[str]] = None) -> PackedSequenceBatch:
+    if not x_groups:
+        raise AssertionError("pack_token_groups requires at least one token group")
+    if group_names is None:
+        group_names = [f"group_{idx}" for idx in range(len(x_groups))]
+    if len(group_names) != len(x_groups):
+        raise AssertionError("group_names must match x_groups length")
+
+    dim = x_groups[0].shape[-1]
+    device = x_groups[0].device
+    dtype = x_groups[0].dtype
+    seq_lens: List[int] = []
+    group_seq_counts: List[int] = []
+    group_tensor_shapes: List[Tuple[int, int]] = []
+    flat_groups = []
+
+    for x in x_groups:
+        if x.ndim != 3:
+            raise AssertionError("Expected token groups shaped [batch, seq_len, dim]")
+        if x.shape[-1] != dim:
+            raise AssertionError("All token groups must share the same embedding dimension")
+        if x.device != device or x.dtype != dtype:
+            raise AssertionError("All token groups must share device and dtype")
+        batch_size, seq_len, _ = x.shape
+        flat_groups.append(x.reshape(batch_size * seq_len, dim))
+        seq_lens.extend([seq_len] * batch_size)
+        group_seq_counts.append(batch_size)
+        group_tensor_shapes.append((batch_size, seq_len))
+
+    total_tokens = sum(seq_lens)
+    cu_seqlens = torch.empty(len(seq_lens) + 1, device=device, dtype=torch.int32)
+    cu_seqlens[0] = 0
+    if seq_lens:
+        cu_seqlens[1:] = torch.tensor(seq_lens, device=device, dtype=torch.int32).cumsum(dim=0)
+    x = torch.cat(flat_groups, dim=0) if total_tokens > 0 else x_groups[0].new_empty((0, dim))
+    max_seqlen = max(seq_lens, default=0)
+    return PackedSequenceBatch(
+        x=x,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=max_seqlen,
+        seq_lens=seq_lens,
+        group_names=list(group_names),
+        group_seq_counts=group_seq_counts,
+        group_tensor_shapes=group_tensor_shapes,
+    )
+
+
+def unpack_token_groups(packed: PackedSequenceBatch) -> List[Tensor]:
+    outputs = []
+    token_offset = 0
+    dim = packed.x.shape[-1]
+    for batch_size, seq_len in packed.group_tensor_shapes:
+        n_tokens = batch_size * seq_len
+        outputs.append(packed.x[token_offset : token_offset + n_tokens].reshape(batch_size, seq_len, dim))
+        token_offset += n_tokens
+    return outputs
 
 
 class CausalAttentionBlock(nn.Module):
@@ -202,6 +271,15 @@ def get_branges_scales(x, sample_drop_ratio=0.0):
     return brange, residual_scale_factor
 
 
+def get_sequence_branges_scales(n_sequences: int, device: torch.device, sample_drop_ratio: float = 0.0):
+    if n_sequences == 0:
+        return torch.empty(0, dtype=torch.long, device=device), 1.0
+    sample_subset_size = max(int(n_sequences * (1 - sample_drop_ratio)), 1)
+    brange = torch.randperm(n_sequences, device=device)[:sample_subset_size]
+    residual_scale_factor = n_sequences / sample_subset_size
+    return brange, residual_scale_factor
+
+
 def add_residual(x, brange, residual, residual_scale_factor, scaling_vector=None):
     if scaling_vector is None:
         x_flat = x.flatten(1)
@@ -212,6 +290,76 @@ def add_residual(x, brange, residual, residual_scale_factor, scaling_vector=None
             x, brange, residual.to(dtype=x.dtype), scaling=scaling_vector, alpha=residual_scale_factor
         )
     return x_plus_residual
+
+
+def gather_packed_sequences(packed: PackedSequenceBatch, seq_ids: List[int]) -> PackedSequenceBatch:
+    seq_lens = [packed.seq_lens[idx] for idx in seq_ids]
+    max_seqlen = max(seq_lens, default=0)
+    token_slices = []
+    for idx in seq_ids:
+        start = int(packed.cu_seqlens[idx].item())
+        end = int(packed.cu_seqlens[idx + 1].item())
+        token_slices.append(packed.x[start:end])
+    x = torch.cat(token_slices, dim=0) if token_slices else packed.x.new_empty((0, packed.x.shape[-1]))
+    cu_seqlens = torch.empty(len(seq_lens) + 1, device=packed.x.device, dtype=torch.int32)
+    cu_seqlens[0] = 0
+    if seq_lens:
+        cu_seqlens[1:] = torch.tensor(seq_lens, device=packed.x.device, dtype=torch.int32).cumsum(dim=0)
+    return PackedSequenceBatch(
+        x=x,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=max_seqlen,
+        seq_lens=seq_lens,
+        group_names=[],
+        group_seq_counts=[len(seq_ids)],
+        group_tensor_shapes=[],
+    )
+
+
+def scatter_add_sequencewise(
+    full_packed: PackedSequenceBatch,
+    residual_packed: PackedSequenceBatch,
+    kept_seq_ids: List[int],
+    kept_group_scales: List[float],
+    scaling_vector: Optional[Tensor] = None,
+) -> PackedSequenceBatch:
+    out = full_packed.x.clone()
+    for sub_seq_idx, (full_seq_idx, scale) in enumerate(zip(kept_seq_ids, kept_group_scales)):
+        full_start = int(full_packed.cu_seqlens[full_seq_idx].item())
+        full_end = int(full_packed.cu_seqlens[full_seq_idx + 1].item())
+        sub_start = int(residual_packed.cu_seqlens[sub_seq_idx].item())
+        sub_end = int(residual_packed.cu_seqlens[sub_seq_idx + 1].item())
+        residual = residual_packed.x[sub_start:sub_end].to(dtype=out.dtype)
+        if scaling_vector is not None:
+            residual = residual * scaling_vector.to(dtype=residual.dtype)
+        out[full_start:full_end] += residual * scale
+    return replace(full_packed, x=out)
+
+
+def packed_drop_add_residual_stochastic_depth(
+    packed: PackedSequenceBatch,
+    residual_func: Callable[[PackedSequenceBatch], PackedSequenceBatch],
+    sample_drop_ratio: float = 0.0,
+    scaling_vector: Optional[Tensor] = None,
+) -> PackedSequenceBatch:
+    kept_seq_ids: List[int] = []
+    kept_group_scales: List[float] = []
+    seq_base = 0
+    for group_count in packed.group_seq_counts:
+        brange, scale = get_sequence_branges_scales(group_count, packed.x.device, sample_drop_ratio=sample_drop_ratio)
+        kept_seq_ids.extend((seq_base + brange).tolist())
+        kept_group_scales.extend([scale] * brange.numel())
+        seq_base += group_count
+
+    subpacked = gather_packed_sequences(packed, kept_seq_ids)
+    residual_packed = residual_func(subpacked)
+    return scatter_add_sequencewise(
+        packed,
+        residual_packed,
+        kept_seq_ids=kept_seq_ids,
+        kept_group_scales=kept_group_scales,
+        scaling_vector=scaling_vector,
+    )
 
 
 attn_bias_cache: Dict[Tuple, Any] = {}
@@ -314,3 +462,60 @@ class NestedTensorBlock(Block):
             return self.forward_nested(x_or_x_list)
         else:
             raise AssertionError
+
+
+class ParallelFA3Block(Block):
+    def __init__(self, *args, **kwargs) -> None:
+        kwargs["attn_class"] = FlashAttention3Parallel
+        super().__init__(*args, **kwargs)
+
+    def forward_packed(self, packed: PackedSequenceBatch) -> PackedSequenceBatch:
+        if self.training and self.sample_drop_ratio > 0.0:
+
+            def attn_residual_func(subpacked: PackedSequenceBatch) -> PackedSequenceBatch:
+                return replace(
+                    subpacked,
+                    x=self.attn.forward_packed(
+                        self.norm1(subpacked.x),
+                        cu_seqlens=subpacked.cu_seqlens,
+                        max_seqlen=subpacked.max_seqlen,
+                    ),
+                )
+
+            def ffn_residual_func(subpacked: PackedSequenceBatch) -> PackedSequenceBatch:
+                return replace(subpacked, x=self.mlp(self.norm2(subpacked.x)))
+
+            packed = packed_drop_add_residual_stochastic_depth(
+                packed,
+                residual_func=attn_residual_func,
+                sample_drop_ratio=self.sample_drop_ratio,
+                scaling_vector=self.ls1.gamma if isinstance(self.ls1, LayerScale) else None,
+            )
+            packed = packed_drop_add_residual_stochastic_depth(
+                packed,
+                residual_func=ffn_residual_func,
+                sample_drop_ratio=self.sample_drop_ratio,
+                scaling_vector=self.ls2.gamma if isinstance(self.ls2, LayerScale) else None,
+            )
+            return packed
+
+        packed = replace(
+            packed,
+            x=packed.x
+            + self.ls1(
+                self.attn.forward_packed(
+                    self.norm1(packed.x),
+                    cu_seqlens=packed.cu_seqlens,
+                    max_seqlen=packed.max_seqlen,
+                )
+            ),
+        )
+        packed = replace(packed, x=packed.x + self.ls2(self.mlp(self.norm2(packed.x))))
+        return packed
+
+    def forward(self, x_or_packed):
+        if isinstance(x_or_packed, PackedSequenceBatch):
+            return self.forward_packed(x_or_packed)
+        if isinstance(x_or_packed, Tensor):
+            return super().forward(x_or_packed)
+        raise AssertionError
